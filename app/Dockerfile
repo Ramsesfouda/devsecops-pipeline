@@ -4,14 +4,17 @@ WORKDIR /build
 COPY requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
-# Runtime stage: no build tools, non-root user, read-only friendly.
+# Runtime stage: no build tools and no pip (its vendored libraries carry CVEs
+# and nothing installs packages at runtime), non-root user, read-only friendly.
 FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 RUN groupadd --system --gid 10001 app \
- && useradd --system --uid 10001 --gid app --no-create-home app
+ && useradd --system --uid 10001 --gid app --no-create-home app \
+ && python -m pip uninstall --yes pip \
+ && rm -rf /usr/local/lib/python3.13/ensurepip
 
 COPY --from=build /install /usr/local
 WORKDIR /app
