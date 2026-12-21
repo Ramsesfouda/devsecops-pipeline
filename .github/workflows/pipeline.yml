@@ -1,0 +1,342 @@
+# DevSecOps pipeline.
+# Every stage is a gate: a finding stops the release.
+#
+#   secrets ─┐
+#   sast ────┤
+#   sca ─────┼─> build (Trivy gate, SBOM, sign) ─> dast ─> deploy to kind (admission control)
+#   config ──┤
+#   test ────┘
+name: pipeline
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  KYVERNO_VERSION: v1.19.2
+  KYVERNO_CHART_VERSION: 3.9.2
+  COSIGN_VERSION: v2.6.6
+  CERT_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/pipeline.yml@refs/heads/main
+  CERT_ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  secrets:
+    name: Secrets (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast:
+    name: SAST (Semgrep, Bandit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install --quiet semgrep bandit
+      - name: Semgrep (Python and Flask rules)
+        run: semgrep scan --config p/python --config p/flask --error --metrics=off app
+      - name: Bandit (medium severity and above)
+        run: bandit -r app -x app/test_app.py -ll
+
+  sca:
+    name: Dependencies (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install --quiet pip-audit
+      - name: Known vulnerabilities in dependencies
+        run: pip-audit -r app/requirements.txt --desc
+
+  config:
+    name: Config (Checkov, Kyverno policy tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Kubernetes manifests
+        uses: bridgecrewio/checkov-action@v12.3151.0
+        with:
+          directory: k8s
+          framework: kubernetes
+          quiet: true
+      - name: Dockerfile
+        uses: bridgecrewio/checkov-action@v12.3151.0
+        with:
+          file: app/Dockerfile
+          framework: dockerfile
+          quiet: true
+      - uses: kyverno/action-install-cli@v0.2.0
+        with:
+          release: ${{ env.KYVERNO_VERSION }}
+      - name: Admission policies behave as expected
+        run: kyverno test policies/tests
+
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install --quiet -r app/requirements.txt
+      - working-directory: app
+        run: python -m unittest -v
+
+  build:
+    name: Build, scan, SBOM, sign
+    needs: [secrets, sast, sca, config, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write  # keyless signing with the workflow's OIDC identity
+    outputs:
+      image: ${{ steps.ref.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Image name (GHCR needs lowercase)
+        id: ref
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Build locally for scanning
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: app
+          load: true
+          tags: devsecops-pipeline:scan
+
+      - name: Image scan (block on HIGH and CRITICAL)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: devsecops-pipeline:scan
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: SBOM (SPDX)
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: devsecops-pipeline:scan
+          format: spdx-json
+          output-file: sbom.spdx.json
+          artifact-name: sbom.spdx.json
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        id: push
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: app
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:main
+
+      - uses: sigstore/cosign-installer@v4.1.4
+        if: github.event_name == 'push'
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Sign the image and attach the SBOM (keyless, Sigstore)
+        if: github.event_name == 'push'
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+        run: |
+          cosign sign --yes "$REF"
+          cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$REF"
+          cosign verify "$REF" \
+            --certificate-identity "$CERT_IDENTITY" \
+            --certificate-oidc-issuer "$CERT_ISSUER" > /dev/null
+          echo "Signed and verified: \`$REF\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish an unsigned copy (used to prove the admission policy works)
+        if: github.event_name == 'push'
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+        run: docker buildx imagetools create --tag "${IMAGE}-unsigned:${GITHUB_SHA}" "$REF"
+
+  dast:
+    name: DAST (OWASP ZAP baseline)
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Start the API
+        env:
+          REF: ${{ needs.build.outputs.image }}@${{ needs.build.outputs.digest }}
+        run: |
+          docker run -d --name api -p 8080:8080 "$REF"
+          for _ in $(seq 1 30); do curl -fsS localhost:8080/healthz && exit 0; sleep 1; done
+          docker logs api; exit 1
+      - name: ZAP baseline (fails on the rules marked FAIL in .zap/rules.tsv)
+        uses: zaproxy/action-baseline@v0.15.0
+        with:
+          target: http://localhost:8080
+          rules_file_name: .zap/rules.tsv
+          cmd_options: -I
+          allow_issue_writing: false
+          fail_action: true
+          artifact_name: zap-report
+
+  deploy:
+    name: Deploy to kind with admission control
+    needs: [build, dast]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: helm/kind-action@v1.15.2
+        with:
+          cluster_name: devsecops
+
+      - name: Install Kyverno
+        run: |
+          helm repo add kyverno https://kyverno.github.io/kyverno/
+          helm install kyverno kyverno/kyverno --namespace kyverno --create-namespace \
+            --version "$KYVERNO_CHART_VERSION" --wait --timeout 5m
+
+      - name: Registry credentials for the private GHCR packages
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for ns in kyverno devsecops policy-test; do
+            kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+            kubectl -n "$ns" create secret docker-registry ghcr-pull \
+              --docker-server=ghcr.io --docker-username="$GHCR_USER" --docker-password="$GHCR_TOKEN" \
+              --dry-run=client -o yaml | kubectl apply -f -
+          done
+
+      - name: Apply the admission policies
+        run: |
+          kubectl apply -f policies/hardened-pods.yaml -f policies/require-signed-images.yaml
+          kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true \
+            validatingpolicies.policies.kyverno.io/hardened-pods --timeout=180s
+          kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true \
+            imagevalidatingpolicies.policies.kyverno.io/require-signed-images --timeout=180s
+
+      - uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Verify signature and SBOM attestation before deploying
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | cosign login ghcr.io -u "$GHCR_USER" --password-stdin
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-identity "$CERT_IDENTITY" --certificate-oidc-issuer "$CERT_ISSUER" > /dev/null
+          cosign verify-attestation "$IMAGE@$DIGEST" --type spdxjson \
+            --certificate-identity "$CERT_IDENTITY" --certificate-oidc-issuer "$CERT_ISSUER" > /dev/null
+
+      - name: Deploy the signed image by digest
+        run: |
+          yq -i '.images[0].digest = strenv(DIGEST)' k8s/kustomization.yaml
+          kubectl apply -k k8s
+          kubectl -n devsecops rollout status deploy/api --timeout=180s
+          kubectl -n devsecops get pods -o wide
+
+      - name: Smoke test
+        run: |
+          kubectl -n devsecops port-forward svc/api 8080:80 >/dev/null 2>&1 &
+          for _ in $(seq 1 15); do curl -fsS localhost:8080/healthz && break; sleep 1; done
+          curl -fsS "localhost:8080/api/hash?text=devsecops"
+          curl -fsSI localhost:8080/ | grep -i '^content-security-policy:'
+
+      - name: "Negative test: a non-hardened pod is refused"
+        run: |
+          set +e
+          out="$(kubectl -n policy-test run insecure --image=nginx:latest --restart=Never 2>&1)"
+          rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -ne 0
+          echo "$out" | grep -q 'hardened-pods'
+
+      - name: "Negative test: an unsigned image is refused"
+        run: |
+          set +e
+          out="$(kubectl apply -f - 2>&1 <<EOF
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: unsigned
+            namespace: policy-test
+          spec:
+            imagePullSecrets: [{name: ghcr-pull}]
+            securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+            containers:
+              - name: api
+                image: ${IMAGE}-unsigned@${DIGEST}
+                resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 128Mi}}
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  readOnlyRootFilesystem: true
+                  capabilities: {drop: [ALL]}
+          EOF
+          )"
+          rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -ne 0
+          echo "$out" | grep -q 'require-signed-images'
+
+      - name: Summary
+        run: |
+          {
+            echo "### Deployment"
+            echo "- Image: \`$IMAGE@$DIGEST\`"
+            echo "- Signature and SBOM attestation verified before deploying"
+            echo "- Rollout complete in an ephemeral kind cluster, smoke test passed"
+            echo "- Admission refused a non-hardened pod and an unsigned copy of the same image"
+          } >> "$GITHUB_STEP_SUMMARY"

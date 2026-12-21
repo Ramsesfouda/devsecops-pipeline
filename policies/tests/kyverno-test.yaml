@@ -1,0 +1,28 @@
+# Run with: kyverno test policies/tests
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: hardened-pods
+policies:
+- ../hardened-pods.yaml
+resources:
+- resources.yaml
+results:
+- isValidatingPolicy: true
+  kind: Pod
+  policy: hardened-pods
+  resources:
+  - good-pod
+  result: pass
+- isValidatingPolicy: true
+  kind: Pod
+  policy: hardened-pods
+  resources:
+  - bad-tag-not-digest
+  - bad-foreign-registry
+  - bad-runs-as-root
+  - bad-privilege-escalation
+  - bad-writable-rootfs
+  - bad-keeps-capabilities
+  - bad-no-resources
+  result: fail

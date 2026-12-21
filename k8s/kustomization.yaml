@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
+images:
+  # The pipeline adds the digest of the signed image here before deploying
+  # (digest: sha256:...). Without it, the admission policies reject the pods.
+  - name: ghcr.io/ramsesfouda/devsecops-pipeline
