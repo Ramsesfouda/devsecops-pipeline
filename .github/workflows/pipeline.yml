@@ -71,13 +71,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Kubernetes manifests
-        uses: bridgecrewio/checkov-action@v12.3151.0
+        uses: bridgecrewio/checkov-action@v12.3153.0
         with:
           directory: k8s
           framework: kubernetes
           quiet: true
       - name: Dockerfile
-        uses: bridgecrewio/checkov-action@v12.3151.0
+        uses: bridgecrewio/checkov-action@v12.3153.0
         with:
           file: app/Dockerfile
           framework: dockerfile
